@@ -10,6 +10,8 @@ from datetime import date, datetime, timedelta
 from functools import wraps
 from urllib.parse import urlparse
 
+import psycopg2
+import psycopg2.extras
 from flask import (
     Flask, render_template, request, redirect, session, flash, url_for,
     Response, abort
@@ -19,16 +21,16 @@ from werkzeug.security import generate_password_hash, check_password_hash
 app = Flask(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-# Caminho absoluto do banco (funciona local e em hospedagem, independente do cwd).
 DB = os.path.join(BASE_DIR, "database.db")
 SECRET_FILE = os.path.join(BASE_DIR, "secret_key.txt")
+DATABASE_URL = os.environ.get("DATABASE_URL")
 
 
 def carregar_secret_key():
-    """Lê a chave de sessão de um arquivo local; cria uma aleatória na 1ª vez.
-
-    Mantida fora do Git (ver .gitignore) para não expor a chave no repositório.
-    """
+    """Lê SECRET_KEY da variável de ambiente (produção) ou arquivo local."""
+    env_key = os.environ.get("SECRET_KEY")
+    if env_key:
+        return env_key.strip()
     if os.path.exists(SECRET_FILE):
         with open(SECRET_FILE, "r") as f:
             return f.read().strip()
@@ -41,15 +43,75 @@ def carregar_secret_key():
 app.secret_key = carregar_secret_key()
 
 
+class PgCursorWrapper:
+    """Adapta sintaxe SQLite (?, COLLATE NOCASE, INSERT OR IGNORE) para PostgreSQL."""
+    def __init__(self, cur):
+        self._cur = cur
+
+    def _adapt_sql(self, sql):
+        sql = sql.replace("COLLATE NOCASE", "")
+        sql = sql.replace("?", "%s")
+        if "INSERT OR IGNORE" in sql:
+            sql = sql.replace("INSERT OR IGNORE", "INSERT")
+            if "ON CONFLICT" not in sql:
+                sql = sql.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+        if sql.strip().upper().startswith("INSERT INTO USERS") and "RETURNING" not in sql.upper():
+            sql = sql.rstrip().rstrip(";") + " RETURNING id"
+        return sql
+
+    def execute(self, sql, params=()):
+        adapted = self._adapt_sql(sql)
+        self._cur.execute(adapted, params)
+        if "RETURNING ID" in adapted.upper():
+            row = self._cur.fetchone()
+            if row:
+                self.lastrowid = row["id"]
+        return self
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+    @property
+    def rowcount(self):
+        return self._cur.rowcount
+
+    def __iter__(self):
+        return iter(self._cur)
+
+
+class PgConnWrapper:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, params=()):
+        cur = PgCursorWrapper(self._conn.cursor(cursor_factory=psycopg2.extras.DictCursor))
+        return cur.execute(sql, params)
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
+
 def get_db():
-    """Abre conexão com o banco e devolve linhas acessíveis por nome de coluna."""
+    """Usa PostgreSQL (Neon) se DATABASE_URL existir; senão, SQLite local."""
+    if DATABASE_URL:
+        url = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+        conn = psycopg2.connect(url)
+        return PgConnWrapper(conn)
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def voltar_para(padrao='/'):
-    """Devolve o Referer só se for do próprio site (evita open-redirect)."""
     ref = request.referrer
     if ref and (not urlparse(ref).netloc or urlparse(ref).netloc == urlparse(request.host_url).netloc):
         return ref
@@ -58,7 +120,6 @@ def voltar_para(padrao='/'):
 
 @app.before_request
 def csrf_protect():
-    """Gera um token de sessão e valida em todo POST (proteção CSRF)."""
     if 'csrf' not in session:
         session['csrf'] = secrets.token_hex(16)
     if request.method == 'POST':
@@ -68,40 +129,29 @@ def csrf_protect():
 
 @app.context_processor
 def inject_globais():
-    """Expõe o token CSRF e o status de admin (sempre fresco do banco) aos templates."""
     eh_admin = bool('usuario_id' in session and is_admin(session['usuario_id']))
     return {'csrf': session.get('csrf', ''), 'eh_admin': eh_admin}
 
 
 def parse_valor(texto):
-    """Converte um valor digitado em float, aceitando o formato brasileiro.
-
-    Ex.: '50,00'->50.0 | '1.234,56'->1234.56 | '1.000'->1000.0 | '1.000.000'->1e6
-    Negativos são permitidos (ajuste/estorno). Rejeita vazio, texto e inf/nan.
-    """
     s = (texto or '').strip()
     if not s:
         raise ValueError('valor vazio')
     if ',' in s:
-        # vírgula = decimal; ponto = separador de milhar (padrão BR)
         s = s.replace('.', '').replace(',', '.')
     elif s.count('.') > 1:
-        # vários pontos sem vírgula = só separadores de milhar (1.000.000)
         s = s.replace('.', '')
     elif '.' in s:
-        # um ponto só é ambíguo: '1.000' (milhar) vs '50.00'/'1.5' (decimal).
-        # 3 dígitos depois do ponto => milhar; senão, decimal.
         inteiro, frac = s.rsplit('.', 1)
         if len(frac) == 3 and inteiro.lstrip('+-').isdigit():
             s = inteiro + frac
-    v = float(s)            # lança ValueError em texto inválido
+    v = float(s)
     if not math.isfinite(v):
         raise ValueError('valor não finito')
     return v
 
 
 def add_months(iso, n):
-    """Soma n meses a uma data 'AAAA-MM-DD', ajustando o dia ao fim do mês."""
     d = datetime.strptime(iso, "%Y-%m-%d").date()
     total = d.month - 1 + n
     ano = d.year + total // 12
@@ -111,13 +161,6 @@ def add_months(iso, n):
 
 
 def registrar_categoria(conn, uid, nome):
-    """Cadastra a categoria na lista do usuário se ainda não existir.
-
-    Permite "criar" categoria só digitando num formulário (lançamento, orçamento,
-    recorrente) — sem precisar abrir a página de Categorias. O UNIQUE COLLATE
-    NOCASE evita duplicar por maiúsc/minúsc; INSERT OR IGNORE ignora repetidas.
-    Não faz commit (quem chama decide).
-    """
     nome = (nome or '').strip()
     if nome:
         conn.execute(
@@ -127,11 +170,9 @@ def registrar_categoria(conn, uid, nome):
 
 
 def categorias_do_usuario(conn, uid):
-    """Lista de categorias para sugestão: as gerenciadas + as já usadas em
-    lançamentos, sem repetir (ignora maiúsc/minúsc) e em ordem alfabética."""
-    nomes = {}  # chave lower -> nome de exibição
+    nomes = {}
     for r in conn.execute(
-        "SELECT nome FROM categorias WHERE usuario_id = ? ORDER BY nome COLLATE NOCASE",
+        "SELECT nome FROM categorias WHERE usuario_id = ? ORDER BY nome",
         (uid,),
     ):
         nomes.setdefault(r["nome"].strip().lower(), r["nome"].strip())
@@ -144,7 +185,6 @@ def categorias_do_usuario(conn, uid):
 
 
 def eh_ultimo_admin(conn, uid):
-    """True se o usuário é admin e é o único admin (não pode perder o status)."""
     alvo = conn.execute("SELECT is_admin FROM users WHERE id = ?", (uid,)).fetchone()
     if not alvo or not alvo["is_admin"]:
         return False
@@ -152,7 +192,6 @@ def eh_ultimo_admin(conn, uid):
 
 
 def registrar_auditoria(conn, acao, detalhe):
-    """Registra uma ação administrativa (quem fez, o quê, quando). Sem commit."""
     conn.execute(
         "INSERT INTO auditoria (admin_id, admin_nome, acao, detalhe, quando) "
         "VALUES (?, ?, ?, ?, ?)",
@@ -162,88 +201,50 @@ def registrar_auditoria(conn, acao, detalhe):
 
 
 def init_db():
-    """Cria/atualiza as tabelas. Idempotente — pode rodar a cada importação."""
+    """Cria as tabelas tanto em PostgreSQL quanto em SQLite."""
     conn = get_db()
+    pk = "SERIAL PRIMARY KEY" if DATABASE_URL else "INTEGER PRIMARY KEY AUTOINCREMENT"
 
-    # Usuários
-    conn.execute("""
+    conn.execute(f"""
         CREATE TABLE IF NOT EXISTS users (
-            id        INTEGER PRIMARY KEY AUTOINCREMENT,
-            username  TEXT    NOT NULL UNIQUE,
-            senha_hash TEXT   NOT NULL,
-            criado_em TEXT    NOT NULL
+            id           {pk},
+            username     TEXT    NOT NULL UNIQUE,
+            senha_hash   TEXT    NOT NULL,
+            criado_em    TEXT    NOT NULL,
+            is_admin     INTEGER NOT NULL DEFAULT 0,
+            falhas       INTEGER NOT NULL DEFAULT 0,
+            bloqueio_ate TEXT
         )
     """)
 
-    # Transações
-    conn.execute("""
+    conn.execute(f"""
         CREATE TABLE IF NOT EXISTS transacoes (
-            id        INTEGER PRIMARY KEY AUTOINCREMENT,
-            descricao TEXT    NOT NULL,
-            valor     REAL    NOT NULL,
-            tipo      TEXT    NOT NULL,
-            categoria TEXT    NOT NULL
+            id         {pk},
+            descricao  TEXT    NOT NULL,
+            valor      REAL    NOT NULL,
+            tipo       TEXT    NOT NULL,
+            categoria  TEXT    NOT NULL,
+            data       TEXT,
+            usuario_id INTEGER,
+            forma      TEXT,
+            detalhes   TEXT,
+            pago       INTEGER NOT NULL DEFAULT 0,
+            grupo      TEXT
         )
     """)
 
-    # Migrações de colunas adicionadas ao longo do tempo
-    colunas = [c["name"] for c in conn.execute("PRAGMA table_info(transacoes)")]
-    if "data" not in colunas:
-        conn.execute("ALTER TABLE transacoes ADD COLUMN data TEXT")
-        conn.execute(
-            "UPDATE transacoes SET data = ? WHERE data IS NULL",
-            (date.today().isoformat(),),
-        )
-    if "usuario_id" not in colunas:
-        # Liga cada transação ao seu dono. Linhas antigas ficam sem dono (NULL)
-        # e são adotadas pelo primeiro usuário que se cadastrar (ver /registrar).
-        conn.execute("ALTER TABLE transacoes ADD COLUMN usuario_id INTEGER")
-    if "forma" not in colunas:
-        # Forma de pagamento dos GASTOS: 'CREDITO' (cai na fatura, ainda a pagar)
-        # ou 'DEBITO' (já saiu da conta). Ganhos e dados antigos ficam NULL,
-        # tratados como "já pago / à vista".
-        conn.execute("ALTER TABLE transacoes ADD COLUMN forma TEXT")
-    if "detalhes" not in colunas:
-        # Anotação opcional do usuário sobre a compra (o que foi comprado etc.).
-        conn.execute("ALTER TABLE transacoes ADD COLUMN detalhes TEXT")
-    if "pago" not in colunas:
-        # Para gastos no CRÉDITO: 1 = fatura já paga; 0 = ainda a pagar.
-        conn.execute("ALTER TABLE transacoes ADD COLUMN pago INTEGER NOT NULL DEFAULT 0")
-    if "grupo" not in colunas:
-        # Identifica as parcelas de uma mesma compra (mesmo grupo). NULL = avulso.
-        conn.execute("ALTER TABLE transacoes ADD COLUMN grupo TEXT")
-
-    # Admin: marca o usuário com privilégio de administração.
-    ucols = [c["name"] for c in conn.execute("PRAGMA table_info(users)")]
-    if "is_admin" not in ucols:
-        conn.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
-    if "falhas" not in ucols:
-        # Controle anti-força-bruta: tentativas de login falhas e bloqueio temporário.
-        conn.execute("ALTER TABLE users ADD COLUMN falhas INTEGER NOT NULL DEFAULT 0")
-    if "bloqueio_ate" not in ucols:
-        conn.execute("ALTER TABLE users ADD COLUMN bloqueio_ate TEXT")
-    # Garante ao menos um admin: promove o usuário mais antigo se não houver nenhum.
-    tem_admin = conn.execute("SELECT COUNT(*) FROM users WHERE is_admin = 1").fetchone()[0]
-    total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-    if tem_admin == 0 and total_users > 0:
-        primeiro = conn.execute("SELECT id FROM users ORDER BY id LIMIT 1").fetchone()[0]
-        conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (primeiro,))
-
-    # Categorias gerenciadas pelo usuário. COLLATE NOCASE no nome faz o UNIQUE
-    # tratar "Mercado" e "mercado" como a mesma categoria (sem duplicar).
-    conn.execute("""
+    conn.execute(f"""
         CREATE TABLE IF NOT EXISTS categorias (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            id         {pk},
             usuario_id INTEGER NOT NULL,
-            nome       TEXT    NOT NULL COLLATE NOCASE,
+            nome       TEXT    NOT NULL,
             UNIQUE (usuario_id, nome)
         )
     """)
 
-    # Orçamentos: limite de gasto por categoria, por usuário (um por categoria).
-    conn.execute("""
+    conn.execute(f"""
         CREATE TABLE IF NOT EXISTS orcamentos (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            id         {pk},
             usuario_id INTEGER NOT NULL,
             categoria  TEXT    NOT NULL,
             limite     REAL    NOT NULL,
@@ -251,10 +252,9 @@ def init_db():
         )
     """)
 
-    # Auditoria: registro simples das ações administrativas (quem, o quê, quando).
-    conn.execute("""
+    conn.execute(f"""
         CREATE TABLE IF NOT EXISTS auditoria (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            id         {pk},
             admin_id   INTEGER,
             admin_nome TEXT,
             acao       TEXT NOT NULL,
@@ -263,18 +263,17 @@ def init_db():
         )
     """)
 
-    # Recorrentes: modelos que geram uma transação por mês (salário, aluguel...).
-    conn.execute("""
+    conn.execute(f"""
         CREATE TABLE IF NOT EXISTS recorrentes (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            usuario_id  INTEGER NOT NULL,
-            descricao   TEXT    NOT NULL,
-            valor       REAL    NOT NULL,
-            tipo        TEXT    NOT NULL,
-            categoria   TEXT    NOT NULL,
-            forma       TEXT,
-            detalhes    TEXT,
-            dia         INTEGER NOT NULL,
+            id                {pk},
+            usuario_id        INTEGER NOT NULL,
+            descricao         TEXT    NOT NULL,
+            valor             REAL    NOT NULL,
+            tipo              TEXT    NOT NULL,
+            categoria         TEXT    NOT NULL,
+            forma             TEXT,
+            detalhes          TEXT,
+            dia               INTEGER NOT NULL,
             ultimo_mes_gerado TEXT
         )
     """)
